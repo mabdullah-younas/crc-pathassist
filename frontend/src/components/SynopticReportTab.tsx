@@ -19,12 +19,24 @@ function ConcordanceBadge({ value }: { value: string | null }) {
   return null;
 }
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function generatePdf(data: any, caseId: string) {
-  const mmrLost = data.mmr_proteins_lost?.length ? data.mmr_proteins_lost.join(', ') : 'None';
-  const ptComp = data.pT_comparison || '';
-  const pnComp = data.pN_comparison || '';
+  const safeCaseId = escapeHtml(caseId);
+  const mmrLost = data.mmr_proteins_lost?.length ? escapeHtml(data.mmr_proteins_lost.join(', ')) : 'None';
+  const ptComp = String(data.pT_comparison || '');
+  const pnComp = String(data.pN_comparison || '');
+  const ptCompSafe = escapeHtml(ptComp);
+  const pnCompSafe = escapeHtml(pnComp);
   const html = `<!DOCTYPE html><html><head><meta charset="utf-8"/>
-  <title>CRC-PathAssist Smart Report — ${caseId}</title>
+  <title>CRC-PathAssist Smart Report — ${safeCaseId}</title>
   <style>
     body{font-family:Georgia,serif;color:#1e293b;background:#fff;padding:40px 48px;font-size:13px;line-height:1.6}
     h1{font-size:22px;font-weight:700;margin-bottom:2px}
@@ -42,44 +54,44 @@ function generatePdf(data: any, caseId: string) {
     .footer{margin-top:32px;font-size:10px;color:#94a3b8;border-top:1px solid #e2e8f0;padding-top:12px}
   </style></head><body>
   <h1>CRC-PathAssist Unified Smart Report</h1>
-  <div class="subtitle">Case ID: ${caseId} &nbsp;·&nbsp; ${new Date().toLocaleString()} &nbsp;·&nbsp; AJCC 8th Edition / CAP Protocol</div>
+  <div class="subtitle">Case ID: ${safeCaseId} &nbsp;·&nbsp; ${escapeHtml(new Date().toLocaleString())} &nbsp;·&nbsp; AJCC 8th Edition / CAP Protocol</div>
   ${data.flag_for_review ? '<div class="warning">⚠ This case has been flagged for senior pathologist review</div>' : ''}
   <div class="section-title">Risk &amp; Confidence</div>
   <table>
-    <tr><td>Risk Tier</td><td>${data.risk_tier} RISK</td></tr>
-    <tr><td>Confidence</td><td>${data.confidence}</td></tr>
+    <tr><td>Risk Tier</td><td>${escapeHtml(data.risk_tier)} RISK</td></tr>
+    <tr><td>Confidence</td><td>${escapeHtml(data.confidence)}</td></tr>
   </table>
   <div class="section-title">Tumour Characteristics</div>
   <table>
-    <tr><td>Tumour Type</td><td>${data.tumour_type}</td></tr>
-    <tr><td>Differentiation</td><td>${data.differentiation_grade}</td></tr>
-    <tr><td>Tumour Budding</td><td>${data.tumour_budding}</td></tr>
-    <tr><td>Tumour-Stroma Ratio</td><td>${data.tumour_stroma_ratio}</td></tr>
-    <tr><td>TIL Density</td><td>${data.til_density}</td></tr>
+    <tr><td>Tumour Type</td><td>${escapeHtml(data.tumour_type)}</td></tr>
+    <tr><td>Differentiation</td><td>${escapeHtml(data.differentiation_grade)}</td></tr>
+    <tr><td>Tumour Budding</td><td>${escapeHtml(data.tumour_budding)}</td></tr>
+    <tr><td>Tumour-Stroma Ratio</td><td>${escapeHtml(data.tumour_stroma_ratio)}</td></tr>
+    <tr><td>TIL Density</td><td>${escapeHtml(data.til_density)}</td></tr>
     <tr><td>Necrosis</td><td>${data.necrosis ? 'Present' : 'Absent'}</td></tr>
-    <tr><td>Mucinous Component</td><td>${data.mucinous_component}</td></tr>
-    <tr><td>Lymphovascular Invasion</td><td>${data.lymphovascular_invasion}</td></tr>
-    <tr><td>Perineural Invasion</td><td>${data.perineural_invasion}</td></tr>
+    <tr><td>Mucinous Component</td><td>${escapeHtml(data.mucinous_component)}</td></tr>
+    <tr><td>Lymphovascular Invasion</td><td>${escapeHtml(data.lymphovascular_invasion)}</td></tr>
+    <tr><td>Perineural Invasion</td><td>${escapeHtml(data.perineural_invasion)}</td></tr>
   </table>
   <div class="section-title">Pathologic Staging + Concordance</div>
   <table>
-    <tr><td>pT (Morphological Estimate)</td><td>${data.morphological_pT_estimate}</td></tr>
-    <tr><td>pT Concordance</td><td><span class="${ptComp === 'CONCORDANT' ? 'concordant' : (ptComp.startsWith('DISCORDANT') ? 'discordant' : '')}">${ptComp || '—'}</span></td></tr>
-    <tr><td>pN Note</td><td>${data.morphological_pN_note}</td></tr>
-    <tr><td>pN Concordance</td><td><span class="${pnComp === 'CONCORDANT' ? 'concordant' : (pnComp.startsWith('DISCORDANT') ? 'discordant' : '')}">${pnComp || '—'}</span></td></tr>
+    <tr><td>pT (Morphological Estimate)</td><td>${escapeHtml(data.morphological_pT_estimate)}</td></tr>
+    <tr><td>pT Concordance</td><td><span class="${ptComp === 'CONCORDANT' ? 'concordant' : (ptComp.startsWith('DISCORDANT') ? 'discordant' : '')}">${ptCompSafe || '—'}</span></td></tr>
+    <tr><td>pN Note</td><td>${escapeHtml(data.morphological_pN_note)}</td></tr>
+    <tr><td>pN Concordance</td><td><span class="${pnComp === 'CONCORDANT' ? 'concordant' : (pnComp.startsWith('DISCORDANT') ? 'discordant' : '')}">${pnCompSafe || '—'}</span></td></tr>
   </table>
   <div class="section-title">Molecular Profile</div>
   <table>
-    <tr><td>MMR Status</td><td>${data.mmr_status}</td></tr>
+    <tr><td>MMR Status</td><td>${escapeHtml(data.mmr_status)}</td></tr>
     <tr><td>MMR Proteins Lost</td><td>${mmrLost}</td></tr>
-    <tr><td>KRAS</td><td>${data.kras_status} (${data.kras_codon})</td></tr>
-    <tr><td>NRAS</td><td>${data.nras_status}</td></tr>
-    <tr><td>BRAF</td><td>${data.braf_status}</td></tr>
+    <tr><td>KRAS</td><td>${escapeHtml(data.kras_status)} (${escapeHtml(data.kras_codon)})</td></tr>
+    <tr><td>NRAS</td><td>${escapeHtml(data.nras_status)}</td></tr>
+    <tr><td>BRAF</td><td>${escapeHtml(data.braf_status)}</td></tr>
   </table>
   <div class="section-title">Clinical Summary</div>
-  <div class="summary">${data.clinical_summary}</div>
+  <div class="summary">${escapeHtml(data.clinical_summary)}</div>
   <div class="section-title">Model Reasoning</div>
-  <div class="reasoning">${data.morphological_reasoning}</div>
+  <div class="reasoning">${escapeHtml(data.morphological_reasoning)}</div>
   <div class="footer">CRC-PathAssist · Research Use Only · Not for clinical diagnosis</div>
   </body></html>`;
   const win = window.open('', '_blank');

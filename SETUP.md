@@ -41,26 +41,24 @@ That's it — `run.bat` handles everything else automatically (virtual environme
 ### Step 1: Backend Setup
 
 ```bash
-# Navigate to backend
-cd backend
-
-# Create Python virtual environment
-python -m venv ../env
+# From the repository root: create and activate virtual environment
+python -m venv env
 
 # Activate virtual environment
 # On Windows:
-../env/Scripts/activate
+env\Scripts\activate
 # On Linux/Mac:
-source ../env/bin/activate
+source env/bin/activate
 
-# Install dependencies
+# Install dependencies (requirements.txt is in the repository root)
 pip install -r requirements.txt
 
-# Copy environment config (no API keys required)
-copy .env.example .env         # Windows
-# cp .env.example .env         # Linux/Mac
+# Copy environment config (no API keys required; adjust N_PATCHES/PATCH_SIZE for your GPU)
+copy backend\.env.example backend\.env         # Windows
+# cp backend/.env.example backend/.env         # Linux/Mac
 
 # Start API server
+cd backend
 python -m uvicorn api:app --reload --port 8000
 ```
 
@@ -147,8 +145,8 @@ crc-pathassist/
 
 **Solution**:
 ```bash
-cd backend
-../env/Scripts/activate  # Windows
+# From repository root
+env\Scripts\activate  # Windows
 pip install -r requirements.txt
 ```
 

@@ -140,9 +140,15 @@ FEATURE EXTRACTION GUIDE:
     Always provide an estimate — default "<10%" if mucin is not prominent.
 
 12. morphological_reasoning
-    Write minimum 4 sentences. For each key finding (especially pT estimate,
-    grade, and any invasion features), describe the SPECIFIC VISUAL FEATURES
-    you observed — layer names, cell morphology, spatial relationships.
+    Write 5 structured sentences describing SPECIFIC VISUAL FEATURES observed
+    (layer names, cell morphology, spatial relationships):
+    - Sentence 1: Tumour histological type and glandular differentiation grade.
+    - Sentence 2: Explicitly state whether pericolorectal adipose tissue or
+      loose connective tissue beyond the outer border of the muscularis propria
+      contains tumour cells/desmoplasia (confirm or exclude pT3+ extension).
+    - Sentence 3: Invasive front features (tumour budding, infiltrative vs pushing border).
+    - Sentence 4: Lymphovascular invasion, perineural invasion, and necrosis findings.
+    - Sentence 5: Tumour-stroma ratio, TIL density, and overall confidence rationale.
     Do not write generic statements. Be specific to what you saw.
 
 13. confidence
@@ -160,7 +166,7 @@ MORPHOLOGY_USER_TEMPLATE = """\
 You are viewing {n} H&E patch(es) from a colorectal cancer resection specimen.
 Patch naming convention: *_front = invasive front (prioritise for pT/budding),
 *_interface = tumour-stroma zone, *_centre = tumour centre.
-
+{patch_manifest}
 You have NO clinical staging or biomarker data.
 Analyse the images and extract ONLY what you can see in the pixels.
 
@@ -181,7 +187,7 @@ Return ONLY this JSON (all 13 fields required, no field may be omitted):
   "til_density": "string",
   "necrosis": true/false,
   "mucinous_component": "string",
-  "morphological_reasoning": "string (min 4 sentences, specific visual evidence)",
+  "morphological_reasoning": "string (5 structured sentences; Sentence 2 explicitly confirms/excludes pericolorectal fat involvement beyond MP)",
   "confidence": "High" | "Moderate" | "Low"
 }}
 """

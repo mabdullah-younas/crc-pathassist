@@ -10,8 +10,8 @@ python -m venv ../env
 ../env/Scripts/activate  # Windows
 # or: source ../env/bin/activate  # Linux/Mac
 
-# Install dependencies
-pip install -r requirements.txt
+# Install dependencies (from repository root requirements.txt)
+pip install -r ../requirements.txt
 
 # Run server
 python -m uvicorn api:app --reload --port 8000
@@ -19,8 +19,10 @@ python -m uvicorn api:app --reload --port 8000
 
 ## Files
 
-- **api.py**: FastAPI application with 3 endpoints
-  - `POST /api/generate` — Run smart report + survival concurrently
+- **config.py**: Centralized `.env` configuration loader (`OLLAMA_BASE_URL`, `OLLAMA_MODEL`, `N_PATCHES`, `PATCH_SIZE`, timeouts)
+
+- **api.py**: FastAPI application with v2.1 endpoints + automatic temp-upload cleanup
+  - `POST /api/generate` — Run smart report + survival sequentially (6 GB VRAM safe)
   - `POST /api/smart-report` — Smart report only
   - `POST /api/survival-prediction` — Survival prediction only
 

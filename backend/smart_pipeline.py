@@ -1,48 +1,79 @@
 """
 smart_pipeline.py — CRC-PathAssist unified inference functions
 
-ARCHITECTURE (v2 — anchoring-bias-free):
+ARCHITECTURE (v2.1 — anchoring-bias-free + deterministic Python validation):
   run_smart_report uses a TWO-CALL design:
     Call 1 — images ONLY → morphological assessment (no staging in context)
+    Validator 1 — deterministic Python pT label–reasoning consistency check
     Call 2 — Call-1 output + clinical staging → concordance flags only
-  risk_tier is computed deterministically in Python after both calls.
+    Validator 2 — deterministic Python indeterminate-concordance nullifier
+    Post-processing — deterministic CAP/AJCC risk_tier in Python
 
-  run_survival_prediction — 2-step (feature extraction → LR classifier)
+  run_survival_prediction — 2-step (VLM morphological feature extraction → LR classifier)
 """
 
-import base64
-import json
-import os
-import re
-import pickle
-import warnings
-import numpy as np
-from pathlib import Path
-from PIL import Image
-import io
-import urllib.request
-import urllib.error
+from __future__ import annotations
 
-# ── Prompt constants — single source of truth in prompts.py ───────────────────
+import base64
+import io
+import json
+import logging
+import pickle
+import re
+import urllib.error
+import urllib.request
+import warnings
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from config import get_settings
 from prompts import (
+    CONCORDANCE_SYSTEM,
     MORPHOLOGY_SYSTEM,
     MORPHOLOGY_USER_TEMPLATE,
-    CONCORDANCE_SYSTEM,
     SURVIVAL_FEATURE_SYSTEM,
 )
+from schema import (
+    ConcordanceAssessment,
+    MorphologyAssessment,
+    SmartReportResponse,
+    SurvivalFeatureScores,
+)
 
-# ── Model config ──────────────────────────────────────────────────────────────
-MODEL = "gemma4:e4b"
-N_PATCHES = 4
-PATCH_SIZE = 448
+logger = logging.getLogger(__name__)
+
+# ── Backward-compatible module-level defaults (read from .env via config.py) ──
+_INITIAL_SETTINGS = get_settings()
+MODEL = _INITIAL_SETTINGS.ollama_model
+N_PATCHES = _INITIAL_SETTINGS.n_patches
+PATCH_SIZE = _INITIAL_SETTINGS.patch_size
 
 # ── LR model path ─────────────────────────────────────────────────────────────
-_LR_MODEL_PATH = Path(__file__).parent.parent / "lr_survival_model.pkl"
+_LR_MODEL_PATH = Path(__file__).resolve().parent.parent / "lr_survival_model.pkl"
+
+# ── pT consistency validator patterns ─────────────────────────────────────────
+# Phrases indicating tumour extension beyond muscularis propria into pericolorectal
+# adipose / subserosal / extramural soft tissue (AJCC pT3+ criterion).
+_EXTRAMURAL_POSITIVE_PATTERNS = (
+    re.compile(r"\bpericolorectal\s+(?:fat|adipose|soft\s+tissue|connective\s+tissue)\b", re.IGNORECASE),
+    re.compile(r"\bsubserosal\s+(?:fat|adipose|tissue|invasion|extension)\b", re.IGNORECASE),
+    re.compile(r"\bbeyond\s+(?:the\s+)?(?:outer\s+(?:border|edge)\s+of\s+)?(?:the\s+)?muscularis\s+propria\b", re.IGNORECASE),
+    re.compile(r"\bextramural\s+(?:invasion|extension|fat|adipose|tumou?r)\b", re.IGNORECASE),
+    re.compile(r"\binva(?:ding|sion|des?)\s+(?:into\s+)?(?:the\s+)?(?:pericolorectal|subserosal|mesenteric)\s+(?:fat|adipose|soft\s+tissue)\b", re.IGNORECASE),
+    re.compile(r"\b(?:tumou?r|glands|desmoplastic\s+stroma)\s+(?:within|infiltrating|extending\s+into)\s+(?:pericolorectal\s+)?(?:fat|adipose)\s+lobules\b", re.IGNORECASE),
+)
+
+_NEGATION_PREFIX = re.compile(
+    r"\b(?:no|not|without|absence\s+of|absent|excludes?|excluding|free\s+of|lacks?|does\s+not\s+extend|no\s+evidence\s+of|no\s+tumou?r(?:\s+cells)?\s+seen)\b",
+    re.IGNORECASE,
+)
 
 
 def _load_lr_model():
-    """Load the logistic regression survival model."""
-    for candidate in (_LR_MODEL_PATH, Path(__file__).parent / "lr_survival_model.pkl"):
+    """Load the pre-trained logistic regression survival model if present."""
+    for candidate in (_LR_MODEL_PATH, Path(__file__).resolve().parent / "lr_survival_model.pkl"):
         if candidate.exists():
             with open(candidate, "rb") as f:
                 return pickle.load(f)
@@ -51,9 +82,8 @@ def _load_lr_model():
 
 def _get_model_stats(lr_model) -> dict:
     """
-    Introspect the LR model for accuracy/AUC metadata stored at training time.
-    Falls back to the known SR386 holdout numbers if no metadata is present.
-    Returns dict with keys: model_accuracy, model_auc, model_note.
+    Introspect the LR model for validation metadata stored at training time.
+    Falls back to the known SR386 5-fold cross-validation metrics (n=57) if absent.
     """
     if lr_model is None:
         return {
@@ -67,42 +97,71 @@ def _get_model_stats(lr_model) -> dict:
     return {
         "model_accuracy": f"{acc:.1%}" if isinstance(acc, float) else (str(acc) if acc else "61.4%"),
         "model_auc": f"{auc:.3f}" if isinstance(auc, float) else (str(auc) if auc else "0.605"),
-        "model_note": note or "Validated on 57 held-out SR386 cases. This is a research tool — do not use for clinical decisions.",
+        "model_note": note
+        or (
+            "5-fold CV on 57 SR386 cases (Youden's J threshold 0.496). "
+            "Research prototype only — not validated for clinical prognosis."
+        ),
     }
 
 
-def encode_image(path: str, resize_to: int = PATCH_SIZE) -> str:
-    img = Image.open(path).convert("RGB")
-    img = img.resize((resize_to, resize_to), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
+def _build_patch_manifest(patch_paths: list[str]) -> str:
+    """Format sanitized patch filenames and inferred anatomical tiers for prompt context."""
+    if not patch_paths:
+        return ""
+    lines = ["Provided patches (in order):"]
+    for idx, raw_path in enumerate(patch_paths, start=1):
+        name = Path(raw_path).name
+        # Strip optional 32-char UUID prefix added by API temp storage
+        clean_name = re.sub(r"^[0-9a-f]{32}_", "", name, flags=re.IGNORECASE)
+        lower = clean_name.lower()
+        if "_front" in lower:
+            tier = "Tier 1 — invasive front (prioritise for pT & tumour budding)"
+        elif "_interface" in lower:
+            tier = "Tier 2 — tumour-stroma interface (prioritise for TILs & stroma ratio)"
+        elif "_centre" in lower or "_center" in lower:
+            tier = "Tier 3 — tumour centre (grade, necrosis, mucinous component)"
+        else:
+            tier = "Unspecified region"
+        lines.append(f"  {idx}. {clean_name} [{tier}]")
+    return "\n".join(lines) + "\n"
+
+
+def encode_image(path: str, resize_to: int | None = None) -> str:
+    """Load an H&E image patch, resize with LANCZOS, and return base64 PNG."""
+    target_size = resize_to if resize_to is not None else get_settings().patch_size
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        resized = rgb.resize((target_size, target_size), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        resized.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
 def _call_ollama(system_prompt: str, user_prompt: str, images_b64: list[str]) -> str:
-    OLLAMA_URL = "http://localhost:11434/api/generate"
-    clean_images = []
-    for b64 in images_b64:
-        if "," in b64:
-            clean_images.append(b64.split(",")[1])
-        else:
-            clean_images.append(b64)
+    """Send a deterministic JSON-mode generation request to local Ollama."""
+    settings = get_settings()
+    clean_images = [b64.split(",", 1)[1] if "," in b64 else b64 for b64 in images_b64]
 
-    data = {
-        "model": MODEL,
+    payload = {
+        "model": settings.ollama_model,
         "system": system_prompt,
         "prompt": user_prompt,
         "images": clean_images,
         "stream": False,
         "format": "json",
+        "options": {
+            "temperature": settings.ollama_temperature,
+            "seed": settings.ollama_seed,
+        },
     }
     req = urllib.request.Request(
-        OLLAMA_URL,
-        data=json.dumps(data).encode("utf-8"),
+        settings.ollama_generate_url,
+        data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req) as response:
+        with urllib.request.urlopen(req, timeout=settings.ollama_timeout_seconds) as response:
             res_body = response.read()
             res_json = json.loads(res_body)
             return res_json.get("response", "")
@@ -114,32 +173,150 @@ def _call_ollama(system_prompt: str, user_prompt: str, images_b64: list[str]) ->
         raise RuntimeError(
             f"Ollama connection failed: HTTP {e.code} - {e.reason}. "
             f"Details: {error_body}. "
-            "Ensure Ollama has enough memory and the model is pulled."
-        )
+            "Ensure Ollama has enough memory and the configured model is pulled."
+        ) from e
     except Exception as e:
         raise RuntimeError(
             f"Ollama connection failed: {e}. "
-            "Ensure Ollama is running locally and your model is pulled."
-        )
+            f"Ensure Ollama is running at {settings.ollama_base_url} and '{settings.ollama_model}' is pulled."
+        ) from e
 
 
 def _parse_json(raw: str) -> dict:
-    """Try direct JSON parse, then regex extraction, then return error dict."""
+    """Parse JSON directly, falling back to outermost {...} extraction."""
+    if not isinstance(raw, str) or not raw.strip():
+        return {"error": "Empty response from model", "raw": ""}
     try:
-        return json.loads(raw)
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            return parsed[0]
     except Exception:
         pass
     match = re.search(r"\{[\s\S]+\}", raw)
     if match:
         try:
-            return json.loads(match.group())
+            parsed = json.loads(match.group())
+            if isinstance(parsed, dict):
+                return parsed
         except Exception:
             pass
     return {"error": "Could not parse JSON from model response", "raw": raw[:500]}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# DETERMINISTIC RISK TIER (Fix 3: no longer delegated to LLM)
+# DETERMINISTIC VALIDATOR 1 — pT Label–Reasoning Consistency Check
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _sentence_has_positive_extramural_evidence(sentence: str) -> bool:
+    """
+    Return True if a sentence mentions pericolorectal fat / extramural invasion
+    beyond muscularis propria without a preceding negation in the same clause.
+    """
+    for pattern in _EXTRAMURAL_POSITIVE_PATTERNS:
+        for match in pattern.finditer(sentence):
+            # Inspect the clause window immediately preceding the match (up to 65 chars)
+            window_start = max(0, match.start() - 65)
+            preceding = sentence[window_start : match.start()]
+            # Reset clause window after contrastive conjunctions ("but", "however", "whereas")
+            parts = re.split(r"\b(?:but|however|whereas)\b|[;,]", preceding, flags=re.IGNORECASE)
+            active_clause = parts[-1] if parts else preceding
+            if not _NEGATION_PREFIX.search(active_clause):
+                return True
+    return False
+
+
+def validate_pt_consistency(morphology: dict) -> tuple[dict, bool]:
+    """
+    Detect and correct label–reasoning contradiction where the VLM labels a case
+    pT1 or pT2 while its own morphological_reasoning describes tumour extension
+    into pericolorectal adipose/soft tissue beyond the muscularis propria (pT3).
+
+    Returns:
+        (updated_morphology_dict, was_adjusted_bool)
+    """
+    updated = dict(morphology)
+    raw_pt = (updated.get("morphological_pT_estimate") or "").strip()
+    pt_compact = raw_pt.upper().replace(" ", "")
+    reasoning = (updated.get("morphological_reasoning") or "").strip()
+
+    is_low_pt = bool(re.fullmatch(r"P?T[12]", pt_compact))
+    if not is_low_pt or not reasoning:
+        return updated, False
+
+    sentences = re.split(r"(?<=[.!?])\s+", reasoning)
+    for sentence in sentences:
+        if _sentence_has_positive_extramural_evidence(sentence):
+            audit_note = (
+                f"[Automated pT consistency check: upgraded {raw_pt} → pT3 because "
+                "morphological reasoning describes extramural/pericolorectal tissue "
+                "involvement beyond the muscularis propria.]"
+            )
+            updated["morphological_pT_estimate"] = "pT3"
+            updated["morphological_reasoning"] = f"{reasoning} {audit_note}".strip()
+            logger.info("pT consistency validator upgraded %s -> pT3", raw_pt)
+            return updated, True
+
+    return updated, False
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DETERMINISTIC VALIDATOR 2 — Indeterminate Concordance Nullifier
+# ─────────────────────────────────────────────────────────────────────────────
+
+_INDETERMINATE_PT = {"PTX", "TX", "CANNOT DETERMINE", "CANNOT BE DETERMINED", ""}
+_INDETERMINATE_PN = {"NX", "PNX", "CANNOT DETERMINE", "CANNOT BE DETERMINED", ""}
+
+
+def validate_concordance(
+    morphology: dict,
+    concordance: dict,
+    pT_user: str,
+    pN_user: str,
+) -> dict:
+    """
+    Force pT_comparison / pN_comparison to None whenever either the VLM estimate
+    or the user-supplied surgical record is indeterminate or omitted.
+    Prevents false 'CONCORDANT' flags when both sides are unknown (e.g. pTX).
+    """
+    validated = dict(concordance)
+    morph_pt_upper = (morphology.get("morphological_pT_estimate") or "").upper().strip()
+    user_pt_upper = (pT_user or "").upper().strip()
+    morph_pn_note = (morphology.get("morphological_pN_note") or "").upper().strip()
+    user_pn_upper = (pN_user or "").upper().strip()
+
+    pt_model_indeterminate = (
+        morph_pt_upper in _INDETERMINATE_PT
+        or "CANNOT" in morph_pt_upper
+        or "DETERMINE" in morph_pt_upper
+    )
+    pt_user_indeterminate = (
+        user_pt_upper in _INDETERMINATE_PT
+        or "PTX" in user_pt_upper
+        or not user_pt_upper
+    )
+    if pt_model_indeterminate or pt_user_indeterminate:
+        validated["pT_comparison"] = None
+
+    pn_model_indeterminate = (
+        "CANNOT" in morph_pn_note
+        or "DETERMINE" in morph_pn_note
+        or not morph_pn_note
+    )
+    pn_user_indeterminate = (
+        user_pn_upper in _INDETERMINATE_PN
+        or "NX" in user_pn_upper
+        or not user_pn_upper
+    )
+    if pn_model_indeterminate or pn_user_indeterminate:
+        validated["pN_comparison"] = None
+
+    return validated
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DETERMINISTIC RISK TIER (never delegated to LLM)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def compute_risk_tier(
@@ -150,7 +327,6 @@ def compute_risk_tier(
     mmr: str,
     post_neoadjuvant: bool = False,
     pT_user: str = "",
-    # Additional morphological features for composite fallback scoring
     tumour_budding: str = "",
     differentiation_grade: str = "",
     til_density: str = "",
@@ -158,185 +334,152 @@ def compute_risk_tier(
     tumour_stroma_ratio: str = "",
 ) -> str:
     """
-    Deterministic risk tier computation per CAP/AJCC guidelines.
+    Deterministic risk tier computation aligned with CAP/AJCC guidelines.
 
-    Priority order (first match wins — uses clinical staging when provided):
-      1. Very High  — pT4b (any source) OR Stage IV
-      2. High       — Any N+ (pN1/pN2) OR Stage III
-      3. Intermediate — Stage II (any risk factor: pT4a, LVI, dMMR, post-neo)
-      4. Intermediate — Stage II, no risk factors
-      5. Low        — Stage I, pMMR
+    Priority order (clinical staging rules take precedence when provided):
+      1. Very High    — pT4b (clinical or morphological) OR Stage IV
+      2. High         — Any N+ (pN1/pN2) OR Stage III
+      3. Intermediate — Stage II (any risk profile)
+      4. Low / Interm — Stage I (Low if pMMR; Intermediate if dMMR flagged)
 
-    Morphology-only fallback (when no staging provided):
-      Uses a weighted adverse-feature score across ALL available morphological
-      features so a tier is always derivable from the H&E images alone.
+    Morphology-only composite fallback (when no clinical staging is provided):
+      Weighted adverse-feature score across visible morphological features:
+        Score >= 4 -> High
+        Score 1..3 -> Intermediate
+        Score <= 0 -> Low
+      (pT4b is caught above as Very High.)
     """
-    # ── Normalise all inputs ──────────────────────────────────────────────────
-    # Use provided clinical pT first; fall back to morphological estimate
-    pt_raw  = (pT_user or morphological_pt or "").strip()
-    pt      = pt_raw.upper()
-    pn      = (pN_user or "").upper().strip()
-    # Strip "Stage" / "STAGE" prefix properly with regex, then strip whitespace
-    stg_raw = re.sub(r'^stage\s*', '', (stage_user or "").strip(), flags=re.IGNORECASE).strip().upper()
+    pt_raw = (pT_user or morphological_pt or "").strip()
+    pt = pt_raw.upper().replace(" ", "")
+    pn = (pN_user or "").upper().strip()
+    stg_raw = re.sub(r"^stage\s*", "", (stage_user or "").strip(), flags=re.IGNORECASE).strip().upper()
 
     lvi_present = "PRESENT" in (lvi or "").upper()
-    dmmr = (
-        "DMMR"      in (mmr or "").upper()
-        or "DEFICIENT" in (mmr or "").upper()
-        or "LOSS"     in (mmr or "").upper()
-    )
-
-    # Flexible pT helpers — match pT4b, T4B, pt4b, 4b, etc.
-    def _pt_is(tier: str) -> bool:
-        """Check if pt_raw matches a specific T-stage tier (case-insensitive)."""
-        return bool(re.search(rf'\b{re.escape(tier)}\b', pt_raw, re.IGNORECASE))
+    mmr_upper = (mmr or "").upper().strip()
+    is_no_loss = any(tok in mmr_upper for tok in ("NO LOSS", "NO_LOSS", "PROFICIENT", "PMMR"))
+    dmmr = (not is_no_loss) and any(tok in mmr_upper for tok in ("DMMR", "DEFICIENT", "LOSS"))
 
     def _pt_contains(fragment: str) -> bool:
-        """Broader check — does the raw pT string contain this fragment."""
-        return fragment.upper() in pt.replace(" ", "")
-
-    # ── STAGING-BASED RULES (clinical or morphological pT + pN + stage) ───────
+        return fragment.upper() in pt
 
     # Rule 1 — Very High
     if _pt_contains("4B") or stg_raw in ("IV", "4"):
         return "Very High"
 
     # Rule 2 — High (any N+ or Stage III)
-    n_positive = pn not in ("", "N0", "NX", "CANNOT DETERMINE")
+    n_positive = pn not in ("", "N0", "PN0", "NX", "PNX", "CANNOT DETERMINE")
     if n_positive or stg_raw in ("III", "3"):
         return "High"
 
-    # Rule 3/4 — Stage II  →  always Intermediate (risk factors refine surveillance, not tier)
+    # Rule 3 — Stage II
     if stg_raw in ("II", "2"):
         return "Intermediate"
 
-    # Rule 5 — Stage I
+    # Rule 4 — Stage I
     if stg_raw in ("I", "1"):
         return "Low" if not dmmr else "Intermediate"
 
-    # ── MORPHOLOGY-ONLY COMPOSITE FALLBACK (no clinical staging provided) ─────
-    # Each feature contributes an adverse (+) or protective (-) weight.
-    # Score ≥ 3  → High
-    # Score 1-2  → Intermediate
-    # Score ≤ 0  → Low
-    # (Very High is caught above via pT4b)
+    # Morphology-only composite fallback
     adverse = 0
 
-    # pT contribution (most weight — captures invasion depth)
-    if   _pt_contains("4B"): return "Very High"          # re-check for morph estimate
-    elif _pt_contains("4A"): adverse += 3
-    elif _pt_contains("3"):  adverse += 2                 # pT3 — most common CRC stage
-    elif _pt_contains("2"):  adverse += 0
-    elif _pt_contains("1"):  adverse -= 1
-    # "Cannot determine" pT → adverse stays at 0; other features carry the score
+    if _pt_contains("4A"):
+        adverse += 3
+    elif _pt_contains("3"):
+        adverse += 2
+    elif _pt_contains("2"):
+        adverse += 0
+    elif _pt_contains("1"):
+        adverse -= 1
 
-    # Lymphovascular invasion — independent poor prognostic factor
     if lvi_present:
         adverse += 2
 
-    # Tumour budding
     bud = (tumour_budding or "").upper()
-    if   "BD3" in bud: adverse += 2
-    elif "BD2" in bud: adverse += 1
-    elif "BD1" in bud: adverse += 0
+    if "BD3" in bud:
+        adverse += 2
+    elif "BD2" in bud:
+        adverse += 1
 
-    # Differentiation grade
     grade = (differentiation_grade or "").upper()
-    if   "G4" in grade or "UNDIFFERENTIATED" in grade: adverse += 2
-    elif "G3" in grade or "POORLY"            in grade: adverse += 1
-    elif "G1" in grade or "WELL"              in grade: adverse -= 1
+    if "G4" in grade or "UNDIFFERENTIATED" in grade:
+        adverse += 2
+    elif "G3" in grade or "POORLY" in grade:
+        adverse += 1
+    elif "G1" in grade or "WELL" in grade:
+        adverse -= 1
 
-    # Tumour-stroma ratio
     if "RICH" in (tumour_stroma_ratio or "").upper():
         adverse += 1
 
-    # TIL density — protective at high levels (often MSI-H)
     til = (til_density or "").upper()
-    if   "HIGH" in til:     adverse -= 1
-    elif "LOW"  in til:     adverse += 1
+    if "HIGH" in til:
+        adverse -= 1
+    elif "LOW" in til:
+        adverse += 1
 
-    # Necrosis
     if necrosis:
         adverse += 1
 
-    # dMMR — generally protective for Stage II but adverse context in III/IV
-    # In morphology-only context treat as neutral (no independent scoring)
-
-    # post-neoadjuvant — generally flags higher-risk intent
     if post_neoadjuvant:
         adverse += 1
 
-    # ── Map composite score to tier ───────────────────────────────────────────
-    if   adverse >= 4: return "High"
-    elif adverse >= 1: return "Intermediate"
-    else:              return "Low"
+    if adverse >= 4:
+        return "High"
+    if adverse >= 1:
+        return "Intermediate"
+    return "Low"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Prompt constants are imported from prompts.py (see import block above).
-# MORPHOLOGY_SYSTEM, MORPHOLOGY_USER_TEMPLATE, CONCORDANCE_SYSTEM,
-# and SURVIVAL_FEATURE_SYSTEM are all defined canonically in prompts.py.
-# ─────────────────────────────────────────────────────────────────────────────
-
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# run_smart_report — Two-call anchoring-bias-free architecture (Fix 1)
+# run_smart_report — Two-call anchoring-bias-free architecture
 # ─────────────────────────────────────────────────────────────────────────────
 
 def run_smart_report(patches: list[str], clinical_inputs: dict, molecular_inputs: dict) -> dict:
     """
-    Unified smart report: morphological assessment + concordance check.
-
-    Architecture (v2 — two-call, anchoring-bias-free):
-      Call 1 — images ONLY (MORPHOLOGY_SYSTEM). Zero staging context.
-               Returns morphological features + estimates.
-      Call 2 — text only (CONCORDANCE_SYSTEM). Feeds Call-1 JSON + staging.
-               Returns concordance flags + clinical summary.
-      Post-processing — compute_risk_tier() in Python (deterministic).
+    Unified smart report: morphological assessment + pT validator + concordance check.
 
     Args:
-        patches: list of patch file paths (up to N_PATCHES used)
+        patches: list of H&E patch file paths (capped at settings.n_patches)
         clinical_inputs: dict with keys pT, pN, stage, post_neoadjuvant
         molecular_inputs: dict with keys kras, nras, braf, mmr
 
     Returns:
-        dict conforming to the smart report schema
+        Validated dict conforming to SmartReportResponse
     """
-    patch_paths = patches[:N_PATCHES]
-    images_b64 = [encode_image(p, resize_to=PATCH_SIZE) for p in patch_paths]
+    settings = get_settings()
+    patch_paths = patches[: settings.n_patches]
+    images_b64 = [encode_image(p, resize_to=settings.patch_size) for p in patch_paths]
+    patch_manifest = _build_patch_manifest(patch_paths)
 
-    # ── Unpack inputs ─────────────────────────────────────────────────────────
-    pT_user  = (clinical_inputs.get("pT")    or "").strip()
-    pN_user  = (clinical_inputs.get("pN")    or "").strip()
+    pT_user = (clinical_inputs.get("pT") or "").strip()
+    pN_user = (clinical_inputs.get("pN") or "").strip()
     stage_user = (clinical_inputs.get("stage") or "").strip()
-    post_neo   = bool(clinical_inputs.get("post_neoadjuvant", False))
+    post_neo = bool(clinical_inputs.get("post_neoadjuvant", False))
 
     kras = molecular_inputs.get("kras", "NOT TESTED")
     nras = molecular_inputs.get("nras", "NOT TESTED")
     braf = molecular_inputs.get("braf", "NOT TESTED")
-    mmr  = molecular_inputs.get("mmr",  "NO LOSS")
+    mmr = molecular_inputs.get("mmr", "NO LOSS")
 
-    # ═════════════════════════════════════════════════════════════════════════
     # CALL 1 — Pure morphology (NO staging context)
-    # ═════════════════════════════════════════════════════════════════════════
-    morph_user = MORPHOLOGY_USER_TEMPLATE.format(n=len(images_b64))
+    morph_user = MORPHOLOGY_USER_TEMPLATE.format(n=len(images_b64), patch_manifest=patch_manifest)
     morph_raw = _call_ollama(MORPHOLOGY_SYSTEM, morph_user, images_b64)
-    morphology = _parse_json(morph_raw)
+    morphology_parsed = _parse_json(morph_raw)
 
-    if "error" in morphology:
-        return morphology  # propagate parse failure up
+    if "error" in morphology_parsed:
+        return morphology_parsed
 
-    # ═════════════════════════════════════════════════════════════════════════
+    morphology_model = MorphologyAssessment.model_validate(morphology_parsed)
+    morphology, pt_adjusted = validate_pt_consistency(morphology_model.model_dump())
+
     # CALL 2 — Concordance check (text only, no images)
-    # ═════════════════════════════════════════════════════════════════════════
-    staging_block = ""
     if pT_user or pN_user or stage_user:
-        staging_block = f"""\
-CLINICAL STAGING FROM SURGICAL RECORD:
-  pT stage    : {pT_user  or '[NOT PROVIDED]'}
-  pN stage    : {pN_user  or '[NOT PROVIDED]'}
-  Overall stage: {stage_user or '[NOT PROVIDED]'}"""
+        staging_block = (
+            "CLINICAL STAGING FROM SURGICAL RECORD:\n"
+            f"  pT stage    : {pT_user or '[NOT PROVIDED]'}\n"
+            f"  pN stage    : {pN_user or '[NOT PROVIDED]'}\n"
+            f"  Overall stage: {stage_user or '[NOT PROVIDED]'}"
+        )
     else:
         staging_block = "CLINICAL STAGING: NOT PROVIDED by user."
 
@@ -369,11 +512,12 @@ Return ONLY this JSON:
 }}
 """
     concordance_raw = _call_ollama(CONCORDANCE_SYSTEM, concordance_user, [])
-    concordance = _parse_json(concordance_raw)
+    concordance_parsed = _parse_json(concordance_raw)
 
-    if "error" in concordance:
-        # Degrade gracefully — fill concordance fields with nulls
-        concordance = {
+    concordance_error: str | None = None
+    if "error" in concordance_parsed:
+        concordance_error = str(concordance_parsed.get("error", "unknown"))
+        concordance_dict = {
             "pT_comparison": None,
             "pN_comparison": None,
             "mmr_status": "Cannot determine",
@@ -384,163 +528,84 @@ Return ONLY this JSON:
             "braf_status": "Not tested",
             "clinical_summary": "Concordance assessment could not be completed due to a parsing error.",
             "flag_for_review": True,
-            "_concordance_error": concordance.get("error", "unknown"),
         }
+    else:
+        concordance_dict = ConcordanceAssessment.model_validate(concordance_parsed).model_dump()
 
-    # ═════════════════════════════════════════════════════════════════════════
-    # PYTHON-SIDE CONCORDANCE VALIDATION
-    # The LLM can hallucinate CONCORDANT when both sides are indeterminate
-    # (e.g. user provides pTX and model returns "Cannot determine").
-    # Concordance is only meaningful when BOTH sides have a real estimate.
-    # Rule: force pT_comparison / pN_comparison to null when:
-    #   - The model estimate is "Cannot determine" / empty, OR
-    #   - The user-supplied value is an "unknown" code (pTX, NX) OR was not provided.
-    # ═════════════════════════════════════════════════════════════════════════
-    _INDETERMINATE_PT = {"PTX", "PTX", "CANNOT DETERMINE", "CANNOT BE DETERMINED", ""}
-    _INDETERMINATE_PN = {"NX", "CANNOT DETERMINE", "CANNOT BE DETERMINED", ""}
+    concordance_validated = validate_concordance(morphology, concordance_dict, pT_user, pN_user)
 
-    morph_pt_upper = (morphology.get("morphological_pT_estimate") or "").upper().strip()
-    user_pt_upper  = pT_user.upper().strip()
-    morph_pn_note  = (morphology.get("morphological_pN_note") or "").upper()
-    user_pn_upper  = pN_user.upper().strip()
-
-    # pT concordance — null when either side is indeterminate
-    pt_model_indeterminate = (
-        morph_pt_upper in _INDETERMINATE_PT
-        or "CANNOT" in morph_pt_upper
-        or "DETERMINE" in morph_pt_upper
-    )
-    pt_user_indeterminate = (
-        user_pt_upper in _INDETERMINATE_PT
-        or "PTX" in user_pt_upper
-        or not user_pt_upper  # not provided
-    )
-    if pt_model_indeterminate or pt_user_indeterminate:
-        concordance["pT_comparison"] = None
-
-    # pN concordance — null when either side is indeterminate
-    pn_model_indeterminate = (
-        "CANNOT" in morph_pn_note
-        or "DETERMINE" in morph_pn_note
-        or not morph_pn_note.strip()
-    )
-    pn_user_indeterminate = (
-        user_pn_upper in _INDETERMINATE_PN
-        or "NX" in user_pn_upper
-        or not user_pn_upper  # not provided
-    )
-    if pn_model_indeterminate or pn_user_indeterminate:
-        concordance["pN_comparison"] = None
-
-    # ═════════════════════════════════════════════════════════════════════════
-    # POST-PROCESSING — Deterministic risk tier (Fix 3)
-    # ═════════════════════════════════════════════════════════════════════════
     risk_tier = compute_risk_tier(
-        morphological_pt    = morphology.get("morphological_pT_estimate", ""),
-        pN_user             = pN_user,
-        stage_user          = stage_user,
-        lvi                 = morphology.get("lymphovascular_invasion", ""),
-        mmr                 = mmr,
-        post_neoadjuvant    = post_neo,
-        pT_user             = pT_user,
-        # Extra morphological features for composite fallback scoring
-        tumour_budding      = morphology.get("tumour_budding", ""),
-        differentiation_grade = morphology.get("differentiation_grade", ""),
-        til_density         = morphology.get("til_density", ""),
-        necrosis            = bool(morphology.get("necrosis", False)),
-        tumour_stroma_ratio = morphology.get("tumour_stroma_ratio", ""),
+        morphological_pt=morphology["morphological_pT_estimate"],
+        pN_user=pN_user,
+        stage_user=stage_user,
+        lvi=morphology["lymphovascular_invasion"],
+        mmr=mmr,
+        post_neoadjuvant=post_neo,
+        pT_user=pT_user,
+        tumour_budding=morphology["tumour_budding"],
+        differentiation_grade=morphology["differentiation_grade"],
+        til_density=morphology["til_density"],
+        necrosis=bool(morphology["necrosis"]),
+        tumour_stroma_ratio=morphology["tumour_stroma_ratio"],
     )
 
-    # ═════════════════════════════════════════════════════════════════════════
-    # MERGE — Combine morphology + concordance into final report
-    # ═════════════════════════════════════════════════════════════════════════
-    result = {
-        # ── Core morphological features (from Call 1) ─────────────────────
-        "tumour_type"               : morphology.get("tumour_type", "Cannot determine"),
-        "differentiation_grade"     : morphology.get("differentiation_grade", "Cannot determine"),
-        "morphological_pT_estimate" : morphology.get("morphological_pT_estimate", "Cannot determine"),
-        "morphological_pN_note"     : morphology.get("morphological_pN_note", "Cannot determine"),
-        "lymphovascular_invasion"   : morphology.get("lymphovascular_invasion", "Cannot determine"),
-        "perineural_invasion"       : morphology.get("perineural_invasion", "Cannot determine"),
-        "tumour_budding"            : morphology.get("tumour_budding", "Cannot determine"),
-        "tumour_stroma_ratio"       : morphology.get("tumour_stroma_ratio", "Cannot determine"),
-        "til_density"               : morphology.get("til_density", "Cannot determine"),
-        "necrosis"                  : morphology.get("necrosis", False),
-        "mucinous_component"        : morphology.get("mucinous_component", "Cannot determine"),
-        "morphological_reasoning"   : morphology.get("morphological_reasoning", ""),
-        # ── Concordance fields (from Call 2) ──────────────────────────────
-        "pT_comparison"             : concordance.get("pT_comparison"),
-        "pN_comparison"             : concordance.get("pN_comparison"),
-        "mmr_status"                : concordance.get("mmr_status", "Cannot determine"),
-        "mmr_proteins_lost"         : concordance.get("mmr_proteins_lost", []),
-        "kras_status"               : concordance.get("kras_status", "Not tested"),
-        "kras_codon"                : concordance.get("kras_codon", "N/A"),
-        "nras_status"               : concordance.get("nras_status", "Not tested"),
-        "braf_status"               : concordance.get("braf_status", "Not tested"),
-        "clinical_summary"          : concordance.get("clinical_summary", ""),
-        "flag_for_review"           : concordance.get("flag_for_review", False),
-        # ── Deterministic Python-computed fields ──────────────────────────
-        "risk_tier"                 : risk_tier,
-        "confidence"                : morphology.get("confidence", "Moderate"),
-    }
+    merged = SmartReportResponse(
+        **morphology,
+        **concordance_validated,
+        risk_tier=risk_tier,
+        pt_consistency_adjusted=pt_adjusted,
+    ).model_dump()
 
-    return result
+    if concordance_error is not None:
+        merged["_concordance_error"] = concordance_error
+    return merged
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SURVIVAL PREDICTION — images-only Call 1 + LR classifier
-# SURVIVAL_FEATURE_SYSTEM is imported from prompts.py (see top of file)
+# SURVIVAL PREDICTION — images-only feature extraction + LR classifier
 # ─────────────────────────────────────────────────────────────────────────────
-
 
 def run_survival_prediction(patches: list[str]) -> dict:
     """
-    2-step survival prediction:
-      Step 1: Ollama extracts 4 features from H&E patches (images only — no staging)
-      Step 2: LR classifier produces Good/Poor prediction + probability
-
-    Args:
-        patches: list of patch file paths
-
-    Returns:
-        dict with survival prediction, probability, features, model stats
+    2-step morphological survival risk score:
+      Step 1: Local VLM extracts 4 integer morphological scores (images only).
+      Step 2: Pre-trained LogisticRegression predicts Good/Poor probability using
+              the validated Youden's J threshold (default 0.496).
     """
-    patch_paths = patches[:N_PATCHES]
-    images_b64 = [encode_image(p, resize_to=PATCH_SIZE) for p in patch_paths]
+    settings = get_settings()
+    patch_paths = patches[: settings.n_patches]
+    images_b64 = [encode_image(p, resize_to=settings.patch_size) for p in patch_paths]
+    patch_manifest = _build_patch_manifest(patch_paths)
 
-    # ── Step 1: Feature extraction (images only) ──────────────────────────────
     user_text = (
-        f"You are viewing {len(images_b64)} H&E patches from a colorectal cancer resection specimen.\n"
+        f"You are viewing {len(images_b64)} H&E patch(es) from a colorectal cancer resection specimen.\n"
+        f"{patch_manifest}"
         "Extract the 4 prognostic morphological feature scores as specified.\n"
         "Return ONLY the JSON object with the 4 integer scores."
     )
 
-    features_raw = {}
     try:
         raw = _call_ollama(SURVIVAL_FEATURE_SYSTEM, user_text, images_b64)
         features_raw = _parse_json(raw)
-        if isinstance(features_raw, list) and features_raw:
-            features_raw = features_raw[0]
         if "error" in features_raw:
             raise ValueError(f"Could not parse feature JSON: {raw[:300]}")
     except Exception as e:
         return {"error": f"Feature extraction failed: {e}"}
 
-    # Validate and clamp features
-    til_score      = int(max(0, min(2, features_raw.get("til_score",      1))))
-    stroma_score   = int(max(0, min(1, features_raw.get("stroma_score",   0))))
-    budding_score  = int(max(0, min(3, features_raw.get("budding_score",  0))))
-    necrosis_score = int(max(0, min(1, features_raw.get("necrosis_score", 0))))
+    scores = SurvivalFeatureScores.from_raw(features_raw)
+    til_score = scores.til_score
+    stroma_score = scores.stroma_score
+    budding_score = scores.budding_score
+    necrosis_score = scores.necrosis_score
 
-    # ── Step 2: LR classifier ─────────────────────────────────────────────────
     lr_model = _load_lr_model()
     feature_vector = np.array([[til_score, stroma_score, budding_score, necrosis_score]])
+    fallback_used = False
 
     if lr_model is not None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             try:
-                pred_label = int(lr_model.predict(feature_vector)[0])
                 proba = lr_model.predict_proba(feature_vector)[0]
                 if hasattr(lr_model, "classes_"):
                     classes = list(lr_model.classes_)
@@ -549,32 +614,40 @@ def run_survival_prediction(patches: list[str]) -> dict:
                 else:
                     prob_good = float(proba[1]) if len(proba) > 1 else float(proba[0])
 
+                is_good = prob_good >= settings.survival_threshold
                 survival_prediction = (
-                    "Good (>5 year survival likely)" if pred_label == 1
+                    "Good (>5 year survival likely)"
+                    if is_good
                     else "Poor (<5 year survival likely)"
                 )
                 probability = round(prob_good, 3)
-            except Exception:
-                survival_prediction = "Poor (<5 year survival likely)"
-                probability = 0.35
-                prob_good = 0.35
+            except Exception as exc:
+                logger.warning("LR survival model inference failed; using heuristic fallback: %s", exc)
+                fallback_used = True
+                adverse_score = stroma_score + int(budding_score > 1) + necrosis_score - int(til_score > 0)
+                prob_good = max(0.15, min(0.85, 0.60 - adverse_score * 0.12))
+                probability = round(prob_good, 3)
+                survival_prediction = (
+                    "Good (>5 year survival likely)"
+                    if prob_good >= settings.survival_threshold
+                    else "Poor (<5 year survival likely)"
+                )
     else:
-        # Heuristic fallback if model not found
-        adverse_score = stroma_score + (budding_score > 1) + necrosis_score - (til_score > 0)
+        fallback_used = True
+        adverse_score = stroma_score + int(budding_score > 1) + necrosis_score - int(til_score > 0)
         prob_good = max(0.15, min(0.85, 0.60 - adverse_score * 0.12))
         probability = round(prob_good, 3)
         survival_prediction = (
-            "Good (>5 year survival likely)" if prob_good >= 0.5
+            "Good (>5 year survival likely)"
+            if prob_good >= settings.survival_threshold
             else "Poor (<5 year survival likely)"
         )
 
-    # Human-readable feature labels
-    til_label     = {0: "Low", 1: "Moderate", 2: "High"}.get(til_score, "Unknown")
-    stroma_label  = {0: "Stroma-poor", 1: "Stroma-rich"}.get(stroma_score, "Unknown")
+    til_label = {0: "Low", 1: "Moderate", 2: "High"}.get(til_score, "Unknown")
+    stroma_label = {0: "Stroma-poor", 1: "Stroma-rich"}.get(stroma_score, "Unknown")
     budding_label = {0: "Cannot determine", 1: "Bd1", 2: "Bd2", 3: "Bd3"}.get(budding_score, "Unknown")
     necrosis_bool = necrosis_score == 1
 
-    # Reasoning text
     reasoning_parts = []
     if til_score == 2:
         reasoning_parts.append(
@@ -614,26 +687,27 @@ def run_survival_prediction(patches: list[str]) -> dict:
         )
 
     feature_reasoning = " ".join(reasoning_parts[:3])
-
     stats = _get_model_stats(lr_model)
 
     return {
         "survival_prediction": survival_prediction,
         "probability": probability,
+        "decision_threshold": settings.survival_threshold,
         "features_extracted": {
-            "til_density"  : til_label,
+            "til_density": til_label,
             "stromal_ratio": stroma_label,
             "tumour_budding": budding_label,
-            "necrosis"     : necrosis_bool,
+            "necrosis": necrosis_bool,
         },
         "raw_scores": {
-            "til_score"     : til_score,
-            "stroma_score"  : stroma_score,
-            "budding_score" : budding_score,
+            "til_score": til_score,
+            "stroma_score": stroma_score,
+            "budding_score": budding_score,
             "necrosis_score": necrosis_score,
         },
-        "model_accuracy"  : stats["model_accuracy"],
-        "model_auc"       : stats["model_auc"],
-        "model_note"      : stats["model_note"],
+        "model_accuracy": stats["model_accuracy"],
+        "model_auc": stats["model_auc"],
+        "model_note": stats["model_note"],
         "feature_reasoning": feature_reasoning,
+        "_fallback_used": fallback_used,
     }

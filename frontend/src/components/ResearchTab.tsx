@@ -52,14 +52,14 @@ export default function ResearchTab() {
         </div>
         <div className="p-6">
           <div className="flex flex-wrap gap-2 items-center text-sm font-medium text-slate-700 mb-4">
-            {['H&E Patches','→','Gemma 4 26B Feature Extraction (TIL · Stroma · Budding · Necrosis)','→','Logistic Regression Classifier (SR386-trained)','→','5-Year Survival Prediction + Probability'].map((s, i) => (
+            {['H&E Patches','→','Gemma 4 E4B Feature Extraction (TIL · Stroma · Budding · Necrosis)','→','Logistic Regression Classifier (SR386 5-Fold CV)','→','5-Year Survival Risk Score + Probability'].map((s, i) => (
               s === '→'
                 ? <span key={i} className="text-purple-400 font-bold text-lg">›</span>
                 : <span key={i} className="bg-purple-50 border border-purple-100 text-purple-800 px-3 py-1 rounded-full text-xs font-semibold">{s}</span>
             ))}
           </div>
           <p className="text-sm text-slate-600 leading-relaxed">
-            Gemma 4 extracts 4 numeric feature scores from the H&E patches (TIL density, stroma ratio, tumour budding grade, necrosis). These feed into a pre-trained Logistic Regression classifier (validated on 57 held-out SR386 cases) to produce a Good/Poor 5-year survival prediction with probability score. No clinical staging or molecular data is used in this pipeline.
+            Gemma 4 E4B extracts 4 numeric morphological scores from the H&amp;E patches (TIL density, stroma ratio, tumour budding grade, necrosis). These feed into an L2-regularized Logistic Regression classifier evaluated via 5-fold stratified cross-validation on 57 SR386 cases (Youden&apos;s J threshold 0.496). No clinical staging or molecular data is used in this pipeline.
           </p>
         </div>
       </section>
@@ -71,10 +71,10 @@ export default function ResearchTab() {
         </div>
         <div className="p-6">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-            <StatCard val="57" label="Test Cases"/>
-            <StatCard val="61.4%" label="Best Accuracy" color="text-emerald-600"/>
-            <StatCard val="0.605" label="Best AUC" color="text-blue-600"/>
-            <StatCard val="26B+LR" label="Best Pipeline" color="text-purple-600"/>
+            <StatCard val="57" label="CV Cases"/>
+            <StatCard val="61.4%" label="5-Fold CV Acc" color="text-emerald-600"/>
+            <StatCard val="0.605" label="5-Fold CV AUC" color="text-blue-600"/>
+            <StatCard val="E4B+LR" label="Best Pipeline" color="text-purple-600"/>
           </div>
           <div className="overflow-x-auto border border-slate-200 rounded-xl">
             <table className="w-full text-sm text-left">
@@ -89,25 +89,25 @@ export default function ResearchTab() {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 <tr>
-                  <td className="p-3 text-slate-700">End-to-end prediction</td>
-                  <td className="p-3 text-slate-600 font-mono text-xs">Gemma 4 E4B (4B, local)</td>
+                  <td className="p-3 text-slate-700">End-to-end (direct prompt, n=56)</td>
+                  <td className="p-3 text-slate-600 font-mono text-xs">Gemma 4 E4B (local)</td>
                   <td className="p-3 text-center text-red-600 font-mono font-bold">0.409</td>
                   <td className="p-3 text-center text-red-600 font-mono font-bold">30.4%</td>
                   <td className="p-3 text-slate-500">Systematic bias toward Poor</td>
                 </tr>
                 <tr>
-                  <td className="p-3 text-slate-700">End-to-end prediction</td>
-                  <td className="p-3 text-slate-600 font-mono text-xs">Gemma 4 26B-A4B</td>
+                  <td className="p-3 text-slate-700">End-to-end (structured prompt, n=57)</td>
+                  <td className="p-3 text-slate-600 font-mono text-xs">Gemma 4 E4B (local)</td>
                   <td className="p-3 text-center text-amber-600 font-mono font-bold">0.500</td>
-                  <td className="p-3 text-center text-amber-600 font-mono font-bold">38.6%</td>
-                  <td className="p-3 text-slate-500">Random chance baseline</td>
+                  <td className="p-3 text-center text-amber-600 font-mono font-bold">40.4%</td>
+                  <td className="p-3 text-slate-500">Chance-level discrimination</td>
                 </tr>
                 <tr className="bg-blue-50/50">
-                  <td className="p-3 font-bold text-blue-700">Gemma features + LR</td>
-                  <td className="p-3 font-mono text-xs text-blue-700 font-bold">Gemma 4 26B + Logistic Regression</td>
+                  <td className="p-3 font-bold text-blue-700">VLM features + LR (5-fold CV, n=57)</td>
+                  <td className="p-3 font-mono text-xs text-blue-700 font-bold">Gemma 4 E4B + Logistic Regression</td>
                   <td className="p-3 text-center font-bold text-blue-700 font-mono">0.605</td>
                   <td className="p-3 text-center font-bold text-blue-700 font-mono">61.4%</td>
-                  <td className="p-3 font-medium text-blue-600">✓ Best result — current system</td>
+                  <td className="p-3 font-medium text-blue-600">Current research prototype (threshold 0.496)</td>
                 </tr>
               </tbody>
             </table>

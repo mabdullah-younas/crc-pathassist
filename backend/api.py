@@ -1,34 +1,49 @@
-import os
+import logging
+import re
 import uuid
-import json
-import asyncio
-import base64
-import io
 from pathlib import Path
-from PIL import Image
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from fastapi.concurrency import run_in_threadpool
 
-# ── Backend detection ─────────────────────────────────────────────────────────
-BACKEND_DIR = Path(__file__).parent.resolve()
+from config import get_settings
+
+logger = logging.getLogger(__name__)
+
+# ── Backend paths & constants ─────────────────────────────────────────────────
+BACKEND_DIR = Path(__file__).resolve().parent
 TEMP_DIR = BACKEND_DIR / "temp_uploads"
 TEMP_DIR.mkdir(exist_ok=True)
 
+_ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp"}
+_SAFE_CASE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
 def str_to_bool(value: str) -> bool:
-    """Accept True/False/true/false/1/0 from HTML form data."""
+    """Accept True/False/true/false/1/0/yes from HTML form data."""
     return str(value).strip().lower() in ("true", "1", "yes")
+
+
+def _sanitize_filename(raw_name: str | None) -> str:
+    """Strip directory components and unsafe characters from an uploaded filename."""
+    base = Path(raw_name or "patch.png").name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    return cleaned or "patch.png"
+
 
 # ── Import real pipeline (falls back to mock on import error) ─────────────────
 try:
     from smart_pipeline import run_smart_report, run_survival_prediction
+
     _SMART_PIPELINE_AVAILABLE = True
 except Exception as _e2:
     _SMART_PIPELINE_AVAILABLE = False
-    print(f"[WARNING] Smart pipeline import failed: {_e2}")
+    logger.warning("Smart pipeline import failed; mock fallback active: %s", _e2)
 
-# ── Mock fallbacks ─────────────────────────────────────────────────────────────
+
+# ── Mock fallbacks (used only when no files uploaded or pipeline unavailable) ─
 def _mock_smart_report(case: dict) -> dict:
     pT_user = case.get("pT", "").strip()
     pN_user = case.get("pN", "").strip()
@@ -36,9 +51,17 @@ def _mock_smart_report(case: dict) -> dict:
         "tumour_type": "Adenocarcinoma (NOS)",
         "differentiation_grade": "Moderately differentiated (G2)",
         "morphological_pT_estimate": "pT3",
-        "pT_comparison": "CONCORDANT" if pT_user == "pT3" else (f"DISCORDANT — model: pT3, record: {pT_user}" if pT_user else None),
+        "pT_comparison": (
+            "CONCORDANT"
+            if pT_user == "pT3"
+            else (f"DISCORDANT — model: pT3, record: {pT_user}" if pT_user else None)
+        ),
         "morphological_pN_note": "No regional lymph node involvement visible in available patches",
-        "pN_comparison": "CONCORDANT" if pN_user in ["N0", ""] else (f"DISCORDANT — model: N0, record: {pN_user}" if pN_user else None),
+        "pN_comparison": (
+            "CONCORDANT"
+            if pN_user in ["N0", ""]
+            else (f"DISCORDANT — model: N0, record: {pN_user}" if pN_user else None)
+        ),
         "lymphovascular_invasion": "Not identified",
         "perineural_invasion": "Not identified",
         "tumour_budding": "Low (Bd1)",
@@ -65,13 +88,16 @@ def _mock_smart_report(case: dict) -> dict:
             "Invasion into pericolorectal fat is suggested by the morphological appearance, consistent with pT3. "
             "No lymphovascular spaces are identified. TIL density is moderate, consistent with pMMR status."
         ),
+        "pt_consistency_adjusted": False,
         "_mock": True,
     }
+
 
 def _mock_survival() -> dict:
     return {
         "survival_prediction": "Good (>5 year survival likely)",
         "probability": 0.62,
+        "decision_threshold": get_settings().survival_threshold,
         "features_extracted": {
             "til_density": "Moderate",
             "stromal_ratio": "Stroma-poor",
@@ -81,7 +107,10 @@ def _mock_survival() -> dict:
         "raw_scores": {"til_score": 1, "stroma_score": 0, "budding_score": 1, "necrosis_score": 0},
         "model_accuracy": "61.4%",
         "model_auc": "0.605",
-        "model_note": "Validated on 57 held-out SR386 cases. This is a research tool — do not use for clinical decisions.",
+        "model_note": (
+            "5-fold CV on 57 SR386 cases (Youden's J threshold 0.496). "
+            "Research prototype only — not validated for clinical prognosis."
+        ),
         "feature_reasoning": (
             "Moderate TIL density is observed at the tumour-stroma interface. "
             "Stroma-poor morphology (<50% stromal area) is associated with more favourable outcomes. "
@@ -90,44 +119,78 @@ def _mock_survival() -> dict:
         "_mock": True,
     }
 
+
 # ── App ────────────────────────────────────────────────────────────────────────
-app = FastAPI(title="CRC-PathAssist API", version="2.0.0")
+_settings = get_settings()
+app = FastAPI(title="CRC-PathAssist API", version="2.1.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=list(_settings.cors_origins),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+
 @app.get("/api/health")
 async def health_check():
+    cfg = get_settings()
     return {
         "status": "ok",
-        "service": "CRC-PathAssist API v2",
+        "service": "CRC-PathAssist API v2.1",
         "smart_pipeline": _SMART_PIPELINE_AVAILABLE,
+        "model": cfg.ollama_model,
+        "n_patches": cfg.n_patches,
+        "patch_size": cfg.patch_size,
     }
 
 
 async def _save_uploads(files: list[UploadFile]) -> list[str]:
     """
-    Save uploaded files to temp dir with UUID prefix and return absolute paths.
-    UUID prefix prevents concurrent requests with identical filenames from
-    overwriting each other (race condition fix).
+    Validate and save uploaded image patches to TEMP_DIR with a UUID prefix.
+    Callers MUST invoke _cleanup_uploads() in a finally block so patient patches
+    are deleted immediately after inference.
     """
-    saved = []
-    for f in files:
-        safe_name = f"{uuid.uuid4().hex}_{f.filename}"
-        dest = TEMP_DIR / safe_name
-        content = await f.read()
-        dest.write_bytes(content)
-        saved.append(str(dest))
+    max_bytes = get_settings().max_upload_mb * 1024 * 1024
+    saved: list[str] = []
+    try:
+        for f in files:
+            safe_base = _sanitize_filename(f.filename)
+            ext = Path(safe_base).suffix.lower()
+            if ext not in _ALLOWED_IMAGE_EXTENSIONS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported file extension '{ext}'. Allowed: {sorted(_ALLOWED_IMAGE_EXTENSIONS)}",
+                )
+            content = await f.read()
+            if len(content) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded file '{safe_base}' exceeds maximum size of {get_settings().max_upload_mb} MB.",
+                )
+            dest = TEMP_DIR / f"{uuid.uuid4().hex}_{safe_base}"
+            dest.write_bytes(content)
+            saved.append(str(dest))
+    except Exception:
+        _cleanup_uploads(saved)
+        raise
     return saved
 
 
+def _cleanup_uploads(paths: list[str]) -> None:
+    """Remove temporary uploaded patch files after inference completes."""
+    for raw_path in paths:
+        try:
+            path = Path(raw_path)
+            if path.exists() and path.resolve().parent == TEMP_DIR.resolve():
+                path.unlink()
+        except OSError as exc:
+            logger.warning("Failed to remove temp upload %s: %s", raw_path, exc)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# NEW: /api/generate — runs smart report + survival in parallel
+# /api/generate — runs smart report + survival sequentially to protect VRAM
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.post("/api/generate")
@@ -141,31 +204,31 @@ async def api_generate(
     nras: str = Form("NOT TESTED"),
     braf: str = Form("NOT TESTED"),
     mmr: str = Form("NO LOSS"),
-    post_neo: str = Form("False")
+    post_neo: str = Form("False"),
 ):
     """
-    Runs smart report + survival prediction concurrently.
-    Returns both results in one response.
+    Runs smart report + survival prediction and returns both results in one response.
+    Executes sequentially against local Ollama so 6 GB VRAM GPUs do not contend
+    on concurrent vision-projection allocations.
     """
+    saved_paths: list[str] = []
     try:
         saved_paths = await _save_uploads(files)
 
-        clinical_inputs = {"pT": pT, "pN": pN, "stage": stage, "post_neoadjuvant": str_to_bool(post_neo)}
+        clinical_inputs = {
+            "pT": pT,
+            "pN": pN,
+            "stage": stage,
+            "post_neoadjuvant": str_to_bool(post_neo),
+        }
         molecular_inputs = {"kras": kras, "nras": nras, "braf": braf, "mmr": mmr}
 
         if _SMART_PIPELINE_AVAILABLE and saved_paths:
-            # Run both in parallel via thread pool (blocking calls)
-            report_task = run_in_threadpool(
+            report_result = await run_in_threadpool(
                 run_smart_report, saved_paths, clinical_inputs, molecular_inputs
             )
-            survival_task = run_in_threadpool(
-                run_survival_prediction, saved_paths
-            )
-            report_result, survival_result = await asyncio.gather(
-                report_task, survival_task
-            )
+            survival_result = await run_in_threadpool(run_survival_prediction, saved_paths)
         else:
-            # Fallback mocks
             case = {"pT": pT, "pN": pN, "stage": stage}
             report_result = _mock_smart_report(case)
             survival_result = _mock_survival()
@@ -184,13 +247,14 @@ async def api_generate(
     except HTTPException:
         raise
     except Exception as e:
-        import traceback
-        traceback.print_exc()
+        logger.exception("Unhandled error in /api/generate")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _cleanup_uploads(saved_paths)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# NEW: /api/smart-report — standalone
+# /api/smart-report — standalone
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.post("/api/smart-report")
@@ -204,12 +268,17 @@ async def api_smart_report(
     nras: str = Form("NOT TESTED"),
     braf: str = Form("NOT TESTED"),
     mmr: str = Form("NO LOSS"),
-    post_neo: str = Form("False")
+    post_neo: str = Form("False"),
 ):
+    saved_paths: list[str] = []
     try:
         saved_paths = await _save_uploads(files)
-        # Include post_neoadjuvant so compute_risk_tier() gets the correct flag
-        clinical_inputs = {"pT": pT, "pN": pN, "stage": stage, "post_neoadjuvant": str_to_bool(post_neo)}
+        clinical_inputs = {
+            "pT": pT,
+            "pN": pN,
+            "stage": stage,
+            "post_neoadjuvant": str_to_bool(post_neo),
+        }
         molecular_inputs = {"kras": kras, "nras": nras, "braf": braf, "mmr": mmr}
 
         if _SMART_PIPELINE_AVAILABLE and saved_paths:
@@ -225,18 +294,22 @@ async def api_smart_report(
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception("Unhandled error in /api/smart-report")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _cleanup_uploads(saved_paths)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# NEW: /api/survival-prediction — standalone
+# /api/survival-prediction — standalone
 # ─────────────────────────────────────────────────────────────────────────────
 
 @app.post("/api/survival-prediction")
 async def api_survival_prediction(
     files: list[UploadFile] = File(default=[]),
-    case_id: str = Form("DEMO_001")
+    case_id: str = Form("DEMO_001"),
 ):
+    saved_paths: list[str] = []
     try:
         saved_paths = await _save_uploads(files)
 
@@ -251,7 +324,10 @@ async def api_survival_prediction(
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception("Unhandled error in /api/survival-prediction")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _cleanup_uploads(saved_paths)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -271,31 +347,32 @@ async def api_report(
     mmr: str = Form("NO LOSS"),
     post_neo: str = Form("False"),
 ):
+    saved_paths: list[str] = []
     try:
         saved_paths = await _save_uploads(files)
-        case = {
-            "case_id": case_id,
-            "patches": saved_paths,
-            "pT": pT, "pN": pN, "stage": stage,
-            "kras": kras, "nras": nras, "braf": braf, "mmr": mmr,
+        clinical_inputs = {
+            "pT": pT,
+            "pN": pN,
+            "stage": stage,
             "post_neoadjuvant": str_to_bool(post_neo),
-            "survival_status": "unknown",
         }
+        molecular_inputs = {"kras": kras, "nras": nras, "braf": braf, "mmr": mmr}
         if _SMART_PIPELINE_AVAILABLE and saved_paths:
             report = await run_in_threadpool(
-                run_smart_report, saved_paths, 
-                {"pT": pT, "pN": pN, "stage": stage},
-                {"kras": kras, "nras": nras, "braf": braf, "mmr": mmr}
+                run_smart_report, saved_paths, clinical_inputs, molecular_inputs
             )
         else:
-            report = _mock_smart_report(case)
+            report = _mock_smart_report({"pT": pT, "pN": pN, "stage": stage})
         if "error" in report:
             raise HTTPException(status_code=500, detail=str(report))
         return report
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception("Unhandled error in /api/report")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _cleanup_uploads(saved_paths)
 
 
 @app.post("/api/qa")
@@ -311,25 +388,22 @@ async def api_qa(
     mmr: str = Form("NO LOSS"),
     post_neo: str = Form("False"),
 ):
+    saved_paths: list[str] = []
     try:
         saved_paths = await _save_uploads(files)
-        case = {
-            "case_id": case_id,
-            "patches": saved_paths,
-            "pT": pT, "pN": pN, "stage": stage,
-            "kras": kras, "nras": nras, "braf": braf, "mmr": mmr,
+        clinical_inputs = {
+            "pT": pT,
+            "pN": pN,
+            "stage": stage,
             "post_neoadjuvant": str_to_bool(post_neo),
         }
+        molecular_inputs = {"kras": kras, "nras": nras, "braf": braf, "mmr": mmr}
         if _SMART_PIPELINE_AVAILABLE and saved_paths:
             report = await run_in_threadpool(
-                run_smart_report, saved_paths,
-                {"pT": pT, "pN": pN, "stage": stage},
-                {"kras": kras, "nras": nras, "braf": braf, "mmr": mmr}
+                run_smart_report, saved_paths, clinical_inputs, molecular_inputs
             )
             til = (report.get("til_density") or "").lower()
             mmr_status = (report.get("mmr_status") or "").lower()
-            # High TIL + pMMR is biologically atypical (usually dMMR shows high TILs).
-            # Flag as discordant to prompt IHC verification.
             til_mmr_concordant = not (til == "high" and "proficient" in mmr_status)
 
             discordances = []
@@ -386,13 +460,22 @@ async def api_qa(
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception("Unhandled error in /api/qa")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        _cleanup_uploads(saved_paths)
 
 
 @app.get("/api/pdf/{case_id}")
 async def download_pdf(case_id: str):
-    pdf_path = BACKEND_DIR / f"report_{case_id}.pdf"
-    if not pdf_path.exists():
+    """Serve a pre-generated report PDF if present, enforcing strict case_id sanitization."""
+    if not _SAFE_CASE_ID_RE.fullmatch(case_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid case_id. Only alphanumeric characters, hyphens, and underscores are permitted.",
+        )
+    pdf_path = (BACKEND_DIR / f"report_{case_id}.pdf").resolve()
+    if pdf_path.parent != BACKEND_DIR or not pdf_path.exists():
         raise HTTPException(status_code=404, detail=f"No PDF found for case {case_id}")
     return FileResponse(
         path=str(pdf_path),
@@ -403,4 +486,5 @@ async def download_pdf(case_id: str):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("api:app", host="0.0.0.0", port=8000, reload=True)
+
+    uvicorn.run("api:app", host="127.0.0.1", port=8000, reload=True)
